@@ -42,6 +42,16 @@ type DockerConfigJSON struct {
 	Auths AuthConfigs `json:"auths"`
 }
 
+// PersistResult contains the results of persisting credentials.
+type PersistResult struct {
+	// ConfigDir is the directory containing the docker config.json file.
+	ConfigDir string
+	// HelpMessage contains human-readable info about the credential sources.
+	HelpMessage []string
+	// CloudRegistries are servers that will use on-demand cloud authentication.
+	CloudRegistries []string
+}
+
 var defaultBackoff = wait.Backoff{ // retries after 1s 2s 4s 8s 16s
 	Duration: time.Second,
 	Factor:   2,
@@ -53,10 +63,10 @@ func Persist(
 	logger logr.Logger,
 	cfg *rest.Config,
 	credentials []hephv1.RegistryCredentials,
-) (string, []string, error) {
+) (*PersistResult, error) {
 	dir, err := os.MkdirTemp("", "docker-config-")
 	if err != nil {
-		return "", nil, err
+		return nil, err
 	}
 
 	auths := AuthConfigs{}
@@ -66,6 +76,7 @@ func Persist(
 	// in use that can be supplied to any error message(s) that surface
 	// for more easily debugging the source of a failed auth.
 	var helpMessage []string
+	var cloudRegistries []string
 	for _, cred := range credentials {
 		var ac typesregistry.AuthConfig
 
@@ -73,22 +84,22 @@ func Persist(
 		case cred.Secret != nil:
 			clientset, err := clientsetFunc(cfg)
 			if err != nil {
-				return "", nil, err
+				return nil, err
 			}
 			client := clientset.CoreV1().Secrets(cred.Secret.Namespace)
 
 			secret, err := client.Get(ctx, cred.Secret.Name, metav1.GetOptions{})
 			if err != nil {
-				return "", nil, err
+				return nil, err
 			}
 
 			if secret.Type != corev1.SecretTypeDockerConfigJson {
-				return "", nil, fmt.Errorf("invalid secret")
+				return nil, fmt.Errorf("invalid secret")
 			}
 
 			var conf DockerConfigJSON
 			if err := json.Unmarshal(secret.Data[corev1.DockerConfigJsonKey], &conf); err != nil {
-				return "", nil, err
+				return nil, err
 			}
 
 			var servers []string
@@ -109,9 +120,14 @@ func Persist(
 			helpMessage = append(helpMessage, "basic authentication username and password")
 		default:
 			// Cloud auth credentials are fetched on-demand by RefreshingAuthProvider.
-			// Skip writing them to static config to allow on-demand refresh for long builds.
+			// Validate that the server matches a cloud provider pattern (fail fast).
+			if !CloudAuthRegistry.Matches(cred.Server) {
+				//nolint:lll
+				return nil, fmt.Errorf("registry %q does not match any cloud provider pattern (ACR/ECR/GCR) and has no static credentials configured", cred.Server)
+			}
 			logger.Info("Cloud registry will use on-demand authentication", "server", cred.Server)
 			helpMessage = append(helpMessage, fmt.Sprintf("cloud provider on-demand authentication (server: %s)", cred.Server))
+			cloudRegistries = append(cloudRegistries, cred.Server)
 			continue
 		}
 
@@ -121,18 +137,29 @@ func Persist(
 
 	configJSON, err := json.Marshal(dockerCfg)
 	if err != nil {
-		return "", nil, err
+		return nil, err
 	}
 
 	filename := filepath.Join(dir, "config.json")
 	if err = os.WriteFile(filename, configJSON, 0644); err != nil {
-		return "", nil, err
+		return nil, err
 	}
 
-	return dir, helpMessage, err
+	return &PersistResult{
+		ConfigDir:       dir,
+		HelpMessage:     helpMessage,
+		CloudRegistries: cloudRegistries,
+	}, nil
 }
 
-func Verify(ctx context.Context, configDir string, insecureRegistries []string, helpMessage []string) error {
+func Verify(
+	ctx context.Context,
+	configDir string,
+	insecureRegistries []string,
+	helpMessage []string,
+	cloudRegistries []string,
+	logger logr.Logger,
+) error {
 	filename := filepath.Join(configDir, "config.json")
 	data, err := os.ReadFile(filename)
 	if err != nil {
@@ -150,6 +177,8 @@ func Verify(ctx context.Context, configDir string, insecureRegistries []string, 
 	}
 
 	var errs []error
+
+	// Verify static credentials from docker config
 	for server, auth := range configJSON.Auths {
 		auth.ServerAddress = server
 
@@ -169,6 +198,42 @@ func Verify(ctx context.Context, configDir string, insecureRegistries []string, 
 			errs = append(errs, detailedErr)
 		}
 	}
+
+	// Verify cloud registries by attempting to retrieve credentials
+	for _, server := range cloudRegistries {
+		err := wait.ExponentialBackoffWithContext(ctx, defaultBackoff, func(ctx context.Context) (bool, error) {
+			authConfig, err := CloudAuthRegistry.RetrieveAuthorization(ctx, logger, server)
+			if err != nil {
+				if err == cloudauth.ErrNoLoader {
+					// Should not happen since we validated in Persist(), but handle it
+					return false, fmt.Errorf("no cloud auth loader for server %q", server)
+				}
+				// Retry on transient errors
+				return false, nil
+			}
+
+			// Verify the retrieved credentials work
+			auth := typesregistry.AuthConfig{
+				ServerAddress: server,
+				Username:      authConfig.Username,
+				Password:      authConfig.Password,
+			}
+			if _, _, err = svc.Auth(ctx, &auth, "DominoDataLab_Hephaestus/1.0"); err != nil {
+				if errdefs.IsUnauthorized(err) {
+					return false, err
+				}
+				return false, nil
+			}
+
+			return true, nil
+		})
+		if err != nil {
+			//nolint:lll
+			detailedErr := fmt.Errorf("cloud authentication failed for registry %q.\nMake sure the following sources of credentials are correct: %s.\nUnderlying error: %w", server, strings.Join(helpMessage, ", "), err)
+			errs = append(errs, detailedErr)
+		}
+	}
+
 	if len(errs) != 0 {
 		return multierr.Combine(errs...)
 	}

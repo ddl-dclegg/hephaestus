@@ -3,6 +3,7 @@ package cloudauth
 import (
 	"context"
 	"errors"
+	"fmt"
 	"regexp"
 
 	"github.com/docker/docker/api/types/registry"
@@ -10,6 +11,9 @@ import (
 )
 
 var ErrNoLoader = errors.New("no loader found")
+
+// ErrNoMatchingProvider is returned when a server doesn't match any registered cloud provider pattern.
+var ErrNoMatchingProvider = fmt.Errorf("server does not match any cloud provider pattern")
 
 type AuthLoader func(ctx context.Context, logger logr.Logger, server string) (*registry.AuthConfig, error)
 
@@ -38,4 +42,16 @@ func (r *Registry) Register(re *regexp.Regexp, loader AuthLoader) {
 		r.loaders = map[*regexp.Regexp]AuthLoader{}
 	}
 	r.loaders[re] = loader
+}
+
+// Matches returns true if any registered loader's pattern matches the given server.
+// This allows early validation that a server can be handled by cloud auth without
+// actually fetching credentials.
+func (r *Registry) Matches(server string) bool {
+	for re := range r.loaders {
+		if re.MatchString(server) {
+			return true
+		}
+	}
+	return false
 }

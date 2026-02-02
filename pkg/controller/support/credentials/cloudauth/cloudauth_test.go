@@ -38,3 +38,40 @@ func TestRegistry_RetrieveAuthorization(t *testing.T) {
 		t.Errorf("unexpected auth: got %v", auth)
 	}
 }
+
+func TestRegistry_Matches(t *testing.T) {
+	r := &Registry{}
+	r.Register(regexp.MustCompile(`.*\.azurecr\.io`), func(context.Context, logr.Logger, string) (*registry.AuthConfig, error) {
+		return nil, nil
+	})
+	r.Register(regexp.MustCompile(`.*\.dkr\.ecr\..*\.amazonaws\.com`), func(context.Context, logr.Logger, string) (*registry.AuthConfig, error) {
+		return nil, nil
+	})
+
+	tests := []struct {
+		server   string
+		expected bool
+	}{
+		{"myregistry.azurecr.io", true},
+		{"123456789.dkr.ecr.us-east-1.amazonaws.com", true},
+		{"docker.io", false},
+		{"gcr.io", false},
+		{"unknown.example.com", false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.server, func(t *testing.T) {
+			if got := r.Matches(tt.server); got != tt.expected {
+				t.Errorf("Matches(%q) = %v, want %v", tt.server, got, tt.expected)
+			}
+		})
+	}
+}
+
+func TestRegistry_Matches_EmptyRegistry(t *testing.T) {
+	r := &Registry{}
+
+	if r.Matches("any.registry.io") {
+		t.Error("Expected empty registry to not match any server")
+	}
+}

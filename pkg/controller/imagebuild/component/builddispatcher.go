@@ -128,7 +128,7 @@ func (c *BuildDispatcherComponent) Reconcile(coreCtx *core.Context) (ctrl.Result
 
 	log.Info("Processing and persisting registry credentials")
 	persistCredsSeg := txn.StartSegment("credentials-persist")
-	configDir, helpMessage, err := credentials.Persist(coreCtx, buildLog, coreCtx.Config, obj.Spec.RegistryAuth)
+	persistResult, err := credentials.Persist(coreCtx, buildLog, coreCtx.Config, obj.Spec.RegistryAuth)
 	if err != nil {
 		err = fmt.Errorf("registry credentials processing failed: %w", err)
 		txn.NoticeError(newrelic.Error{
@@ -144,7 +144,7 @@ func (c *BuildDispatcherComponent) Reconcile(coreCtx *core.Context) (ctrl.Result
 		if err := os.RemoveAll(path); err != nil {
 			log.Error(err, "Failed to delete registry credentials")
 		}
-	}(configDir)
+	}(persistResult.ConfigDir)
 
 	validateCredsSeg := txn.StartSegment("credentials-validate")
 
@@ -156,7 +156,15 @@ func (c *BuildDispatcherComponent) Reconcile(coreCtx *core.Context) (ctrl.Result
 	}
 
 	buildLog.Info("Validating registry credentials")
-	if err = credentials.Verify(coreCtx, configDir, insecureRegistries, helpMessage); err != nil {
+	err = credentials.Verify(
+		coreCtx,
+		persistResult.ConfigDir,
+		insecureRegistries,
+		persistResult.HelpMessage,
+		persistResult.CloudRegistries,
+		buildLog,
+	)
+	if err != nil {
 		txn.NoticeError(newrelic.Error{
 			Message: err.Error(),
 			Class:   "CredentialsValidateError",
@@ -202,14 +210,14 @@ func (c *BuildDispatcherComponent) Reconcile(coreCtx *core.Context) (ctrl.Result
 	// Create refreshing auth provider for cloud registries (ACR/ECR/GCR)
 	authProvider := buildkit.NewRefreshingAuthProvider(
 		credentials.CloudAuthRegistry,
-		configDir,
+		persistResult.ConfigDir,
 		buildLog,
 	)
 
 	bldr := buildkit.
 		NewClientBuilder(addr).
 		WithLogger(coreCtx.Log.WithName("buildkit").WithValues("addr", addr, "logKey", obj.Spec.LogKey)).
-		WithDockerConfigDir(configDir).
+		WithDockerConfigDir(persistResult.ConfigDir).
 		WithAuthProvider(authProvider)
 	if mtls := c.cfg.MTLS; mtls != nil {
 		bldr.WithMTLSAuth(mtls.CACertPath, mtls.CertPath, mtls.KeyPath)

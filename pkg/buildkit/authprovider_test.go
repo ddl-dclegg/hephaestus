@@ -171,3 +171,90 @@ func TestRefreshingAuthProvider_Register(t *testing.T) {
 	_, ok := provider.(*RefreshingAuthProvider)
 	assert.True(t, ok, "Expected RefreshingAuthProvider type")
 }
+
+func TestRefreshingAuthProvider_StaticCredentialsPrecedence(t *testing.T) {
+	// Setup cloud registry that would return different credentials
+	cloudCallCount := 0
+	cloudRegistry := &cloudauth.Registry{}
+	cloudRegistry.Register(regexp.MustCompile(`.*\.azurecr\.io`), func(ctx context.Context, logger logr.Logger, server string) (*registry.AuthConfig, error) {
+		cloudCallCount++
+		return &registry.AuthConfig{
+			Username: "cloud-user",
+			Password: "cloud-token",
+		}, nil
+	})
+
+	// Create a temporary docker config directory with static credentials for the SAME registry
+	tmpDir := t.TempDir()
+	configFile := filepath.Join(tmpDir, "config.json")
+
+	// Create docker config with static credentials for ACR registry
+	data, err := json.Marshal(map[string]interface{}{
+		"auths": map[string]types.AuthConfig{
+			"myregistry.azurecr.io": {
+				Username: "static-user",
+				Password: "static-pass",
+			},
+		},
+	})
+	require.NoError(t, err)
+	err = os.WriteFile(configFile, data, 0600)
+	require.NoError(t, err)
+
+	// Create provider
+	provider := asRefreshingAuthProvider(t, NewRefreshingAuthProvider(cloudRegistry, tmpDir, logr.Discard()))
+
+	// Test: Request credentials for ACR registry that has BOTH static and cloud auth
+	resp, err := provider.Credentials(context.Background(), &auth.CredentialsRequest{
+		Host: "myregistry.azurecr.io",
+	})
+
+	// Verify: Static credentials should take precedence
+	require.NoError(t, err)
+	assert.Equal(t, "static-user", resp.Username, "Static credentials should take precedence over cloud auth")
+	assert.Equal(t, "static-pass", resp.Secret)
+	assert.Equal(t, 0, cloudCallCount, "Cloud auth should NOT be called when static credentials exist")
+}
+
+func TestRefreshingAuthProvider_CloudAuthUsedWhenNoStaticCreds(t *testing.T) {
+	// Setup cloud registry
+	cloudCallCount := 0
+	cloudRegistry := &cloudauth.Registry{}
+	cloudRegistry.Register(regexp.MustCompile(`.*\.azurecr\.io`), func(ctx context.Context, logger logr.Logger, server string) (*registry.AuthConfig, error) {
+		cloudCallCount++
+		return &registry.AuthConfig{
+			Username: "cloud-user",
+			Password: "cloud-token",
+		}, nil
+	})
+
+	// Create a temporary docker config directory with credentials for a DIFFERENT registry
+	tmpDir := t.TempDir()
+	configFile := filepath.Join(tmpDir, "config.json")
+
+	data, err := json.Marshal(map[string]interface{}{
+		"auths": map[string]types.AuthConfig{
+			"docker.io": {
+				Username: "dockerhub-user",
+				Password: "dockerhub-pass",
+			},
+		},
+	})
+	require.NoError(t, err)
+	err = os.WriteFile(configFile, data, 0600)
+	require.NoError(t, err)
+
+	// Create provider
+	provider := asRefreshingAuthProvider(t, NewRefreshingAuthProvider(cloudRegistry, tmpDir, logr.Discard()))
+
+	// Test: Request credentials for ACR registry (no static creds for this host)
+	resp, err := provider.Credentials(context.Background(), &auth.CredentialsRequest{
+		Host: "myregistry.azurecr.io",
+	})
+
+	// Verify: Cloud auth should be used since no static creds for this host
+	require.NoError(t, err)
+	assert.Equal(t, "cloud-user", resp.Username, "Cloud auth should be used when no static credentials")
+	assert.Equal(t, "cloud-token", resp.Secret)
+	assert.Equal(t, 1, cloudCallCount, "Cloud auth should be called when no static credentials exist")
+}
